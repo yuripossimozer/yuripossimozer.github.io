@@ -1,6 +1,8 @@
 \encoding UTF8
 \set ON_ERROR_STOP on
 
+ANALYZE public.staging_resultado, public.staging_notas, public.staging_sistec;
+
 \echo ''
 \echo '=============================================================================='
 \echo ' PAINEL RESUMO DA AUDITORIA (STAGING vs PRODUCAO - MODO ESTRITO)'
@@ -105,31 +107,35 @@ c06_est_match AS (
         ) x
     ),
     stg_novos AS (
-        SELECT turma, estudante_staging, nome_norm,
+        SELECT estudante_staging, nome_norm,
                split_part(nome_norm, ' ', 1) AS p1,
                split_part(nome_norm, ' ', 2) AS p2,
                regexp_replace(nome_norm, '^.* ', '') AS ult
         FROM (
-            SELECT DISTINCT TRIM(r.turma) AS turma, TRIM(r.estudante) AS estudante_staging,
+            SELECT DISTINCT TRIM(r.estudante) AS estudante_staging,
                    translate(lower(regexp_replace(trim(r.estudante), '\s+', ' ', 'g')),
                              'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc') AS nome_norm
             FROM public.staging_resultado r
             WHERE NULLIF(TRIM(r.estudante), '') IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(r.estudante))
         ) y
+    ),
+    matches AS (
+        SELECT s.estudante_staging
+        FROM stg_novos s
+        JOIN prod_norm p ON p.nome_norm = s.nome_norm
+        UNION
+        SELECT s.estudante_staging
+        FROM stg_novos s
+        JOIN prod_norm p ON p.p1 = s.p1 AND p.ult = s.ult
+        WHERE s.ult <> s.p1
+        UNION
+        SELECT s.estudante_staging
+        FROM stg_novos s
+        JOIN prod_norm p ON p.p1 = s.p1 AND p.p2 = s.p2
+        WHERE s.p2 <> '' AND s.p2 NOT IN ('da','de','do','das','dos','e')
     )
-    SELECT COUNT(DISTINCT s.estudante_staging) AS n
-    FROM stg_novos s
-    JOIN prod_norm p
-      ON p.nome_norm = s.nome_norm
-      OR (
-          s.turma !~ '^1'
-          AND s.p1 = p.p1
-          AND (
-              (s.ult <> s.p1 AND s.ult = p.ult)
-              OR (s.p2 <> '' AND s.p2 = p.p2 AND s.p2 NOT IN ('da','de','do','das','dos','e'))
-          )
-      )
+    SELECT COUNT(*) AS n FROM matches
 ),
 c07_vet_novos AS (
     SELECT COUNT(DISTINCT TRIM(r.estudante)) AS n
@@ -150,14 +156,15 @@ c08_ocs_faltantes AS (
 ),
 c09_disc_faltantes AS (
     SELECT COUNT(*) AS n FROM (
-        SELECT DISTINCT o.id, TRIM(n.disciplina)
+        SELECT DISTINCT TRIM(r.oc), TRIM(n.disciplina)
         FROM public.staging_notas n
         JOIN public.staging_resultado r
           ON r.ano = n.ano AND TRIM(r.turma) = TRIM(n.turma) AND TRIM(r.estudante) = TRIM(n.estudante)
-        JOIN public.ocs o ON o.codigo = TRIM(r.oc)
-        WHERE NOT EXISTS (
-            SELECT 1 FROM public.disciplinas d WHERE d.oc_id = o.id AND d.nome = TRIM(n.disciplina)
-        )
+        LEFT JOIN public.ocs o ON o.codigo = TRIM(r.oc)
+        WHERE o.id IS NULL
+           OR NOT EXISTS (
+               SELECT 1 FROM public.disciplinas d WHERE d.oc_id = o.id AND d.nome = TRIM(n.disciplina)
+           )
     ) t
 ),
 c10_disc_grafia_stg AS (
@@ -245,13 +252,21 @@ c16_faixa AS (
         SELECT COUNT(*) FROM public.staging_notas
         WHERE (CASE WHEN TRIM(nota) ~ '^-?[0-9]+([.,][0-9]+)?$'
                     THEN REPLACE(TRIM(nota), ',', '.')::numeric END) NOT BETWEEN 0 AND 100
-           OR TRIM(nota) ~ '^-?[0-9]+[.,][0-9]+$'
-           OR (falta IS NOT NULL AND falta < 0)
+    ) + (
+        SELECT COUNT(*) FROM public.staging_notas
+        WHERE TRIM(nota) ~ '^-?[0-9]+[.,][0-9]+$'
+    ) + (
+        SELECT COUNT(*) FROM public.staging_notas
+        WHERE falta IS NOT NULL AND falta < 0
     ) + (
         SELECT COUNT(*) FROM public.staging_resultado
-        WHERE (porc_faltas IS NOT NULL AND (porc_faltas < 0 OR porc_faltas > 100))
-           OR (dias_letivos IS NOT NULL AND (dias_letivos <= 0 OR dias_letivos > 366))
-           OR (CASE WHEN TRIM(tot_faltas) ~ '^-?[0-9]+([.,][0-9]+)?$'
+        WHERE porc_faltas IS NOT NULL AND (porc_faltas < 0 OR porc_faltas > 100)
+    ) + (
+        SELECT COUNT(*) FROM public.staging_resultado
+        WHERE dias_letivos IS NOT NULL AND (dias_letivos <= 0 OR dias_letivos > 366)
+    ) + (
+        SELECT COUNT(*) FROM public.staging_resultado
+        WHERE (CASE WHEN TRIM(tot_faltas) ~ '^-?[0-9]+([.,][0-9]+)?$'
                     THEN REPLACE(TRIM(tot_faltas), ',', '.')::numeric END) < 0
     ) AS n
 ),
@@ -282,11 +297,17 @@ c18_sujeira AS (
            OR turma ~ cfg.re_sujeira
            OR oc ~ cfg.re_sujeira
            OR COALESCE(res_final, '') ~ cfg.re_sujeira
-           OR COALESCE(observacoes, '') ~ cfg.re_encoding
+           OR COALESCE(ch_anual, '') ~ cfg.re_sujeira
+           OR COALESCE(tot_faltas, '') ~ cfg.re_sujeira
     ) + (
         SELECT COUNT(*) FROM (
-            SELECT DISTINCT turma, estudante, disciplina FROM public.staging_notas, cfg
-            WHERE estudante ~ cfg.re_sujeira OR turma ~ cfg.re_sujeira OR disciplina ~ cfg.re_sujeira
+            SELECT DISTINCT turma, estudante, disciplina, COALESCE(nota, ''), COALESCE(ch, '')
+            FROM public.staging_notas, cfg
+            WHERE estudante ~ cfg.re_sujeira
+               OR turma ~ cfg.re_sujeira
+               OR disciplina ~ cfg.re_sujeira
+               OR COALESCE(nota, '') ~ cfg.re_sujeira
+               OR COALESCE(ch, '') ~ cfg.re_sujeira
         ) x
     ) + (
         SELECT COUNT(*) FROM public.staging_sistec, cfg
@@ -303,6 +324,11 @@ c19_sistec_orfao AS (
       AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM public.staging_resultado r WHERE TRIM(r.estudante) = TRIM(s.estudante))
       AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(s.estudante))
+),
+c20_obs_encoding AS (
+    SELECT COUNT(*) AS n
+    FROM public.staging_resultado, cfg
+    WHERE COALESCE(observacoes, '') ~ cfg.re_encoding
 )
 SELECT check_id, verificacao, qtd, status FROM (
     SELECT 1  AS ord, 'C01' AS check_id, 'Campos obrigatorios vazios (staging_resultado / staging_notas)'         AS verificacao, n AS qtd, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END AS status FROM c01_vazios
@@ -335,13 +361,15 @@ SELECT check_id, verificacao, qtd, status FROM (
     UNION ALL
     SELECT 15, 'C15', 'Alunos aprovados (AP) com campo nota vazio',                                                n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c15_ap_nota_vazia
     UNION ALL
-    SELECT 16, 'C16', 'Valores fora da faixa ou nota decimal (nota 0..100 inteira, porc_faltas 0..100)',           n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c16_faixa
+    SELECT 16, 'C16', 'Valores fora da faixa ou nota decimal (nota 0..100 inteira, porc_faltas 0..100)',           n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c16_faixa
     UNION ALL
     SELECT 17, 'C17', 'Variacao de dias_letivos/ch_anual na turma ou ch na disciplina',                            n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c17_variacao
     UNION ALL
-    SELECT 18, 'C18', 'Sujeira, BOM, invisiveis ou encoding corrompido (inclui res_final/obs)',                    n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c18_sujeira
+    SELECT 18, 'C18', 'Sujeira, BOM, invisiveis ou encoding (inclui nota/ch/ch_anual/tot_faltas/res_final)',       n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c18_sujeira
     UNION ALL
     SELECT 19, 'C19', 'staging_sistec: aluno com cd_sistec sem match em staging_resultado nem prod',               n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c19_sistec_orfao
+    UNION ALL
+    SELECT 20, 'C20', 'Possivel problema de encoding ou BOM em observacoes (conferencia visual)',                  n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c20_obs_encoding
 ) resumo
 ORDER BY ord;
 
@@ -440,7 +468,7 @@ ORDER BY tipo, estudante;
 \echo ''
 \echo '=============================================================================='
 \echo ' [4] DETALHE C06 e C07: ESTUDANTES NOVOS SUSPEITOS (MATCH OU 2a/3a SERIE)'
-\echo '     Calouros normais da 1a serie sem match foram omitidos para nao poluir.'
+\echo '     Inclui fuzzy match na 1a serie; calouros sem match foram omitidos.'
 \echo '=============================================================================='
 WITH prod_norm AS (
     SELECT nome, nome_norm,
@@ -467,29 +495,35 @@ stg_novos AS (
         WHERE NULLIF(TRIM(r.estudante), '') IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(r.estudante))
     ) y
+),
+matches AS (
+    SELECT 'MATCH_GRAFIA_ACENTO' AS motivo, s.turma, s.estudante_staging, p.nome AS possivel_match_producao
+    FROM stg_novos s
+    JOIN prod_norm p ON p.nome_norm = s.nome_norm
+    UNION
+    SELECT 'MATCH_NOME_PARECIDO', s.turma, s.estudante_staging, p.nome
+    FROM stg_novos s
+    JOIN prod_norm p ON p.p1 = s.p1 AND p.ult = s.ult
+    WHERE s.ult <> s.p1
+      AND p.nome_norm <> s.nome_norm
+    UNION
+    SELECT 'MATCH_NOME_PARECIDO', s.turma, s.estudante_staging, p.nome
+    FROM stg_novos s
+    JOIN prod_norm p ON p.p1 = s.p1 AND p.p2 = s.p2
+    WHERE s.p2 <> '' AND s.p2 NOT IN ('da','de','do','das','dos','e')
+      AND p.nome_norm <> s.nome_norm
 )
-SELECT
-    CASE
-        WHEN p.nome IS NOT NULL AND p.nome_norm = s.nome_norm THEN 'MATCH_GRAFIA_ACENTO'
-        WHEN p.nome IS NOT NULL                               THEN 'MATCH_NOME_PARECIDO'
-        ELSE 'NOVO_EM_2A_OU_3A'
-    END AS motivo,
-    s.turma,
-    s.estudante_staging,
-    p.nome AS possivel_match_producao
+SELECT motivo, turma, estudante_staging, possivel_match_producao
+FROM matches
+UNION ALL
+SELECT 'NOVO_EM_2A_OU_3A', s.turma, s.estudante_staging, NULL
 FROM stg_novos s
-LEFT JOIN prod_norm p
-  ON p.nome_norm = s.nome_norm
-  OR (
-      s.turma !~ '^1'
-      AND s.p1 = p.p1
-      AND (
-          (s.ult <> s.p1 AND s.ult = p.ult)
-          OR (s.p2 <> '' AND s.p2 = p.p2 AND s.p2 NOT IN ('da','de','do','das','dos','e'))
-      )
+WHERE s.turma !~ '^1'
+  AND NOT EXISTS (
+      SELECT 1 FROM matches m
+      WHERE m.turma = s.turma AND m.estudante_staging = s.estudante_staging
   )
-WHERE p.nome IS NOT NULL OR s.turma !~ '^1'
-ORDER BY motivo, s.turma, s.estudante_staging, p.nome;
+ORDER BY motivo, turma, estudante_staging, possivel_match_producao;
 
 \echo ''
 \echo '=============================================================================='
@@ -498,13 +532,21 @@ ORDER BY motivo, s.turma, s.estudante_staging, p.nome;
 \echo '=============================================================================='
 WITH stg_ocs AS (
     SELECT DISTINCT TRIM(oc) AS oc_stg,
-           regexp_replace(lower(trim(oc)), '[^a-z0-9]', '', 'g') AS oc_norm
+           regexp_replace(
+               translate(lower(trim(oc)),
+                         'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc'),
+               '[^a-z0-9]', '', 'g'
+           ) AS oc_norm
     FROM public.staging_resultado
     WHERE NULLIF(TRIM(oc), '') IS NOT NULL
 ),
 prod_ocs AS (
     SELECT codigo AS oc_prod,
-           regexp_replace(lower(trim(codigo)), '[^a-z0-9]', '', 'g') AS oc_norm
+           regexp_replace(
+               translate(lower(trim(codigo)),
+                         'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc'),
+               '[^a-z0-9]', '', 'g'
+           ) AS oc_norm
     FROM public.ocs
 )
 SELECT
@@ -533,7 +575,7 @@ WITH stg_disc AS (
     FROM public.staging_notas n
     JOIN public.staging_resultado r
       ON r.ano = n.ano AND TRIM(r.turma) = TRIM(n.turma) AND TRIM(r.estudante) = TRIM(n.estudante)
-    JOIN public.ocs o ON o.codigo = TRIM(r.oc)
+    LEFT JOIN public.ocs o ON o.codigo = TRIM(r.oc)
 ),
 prod_disc AS (
     SELECT oc_id, nome,
@@ -542,12 +584,16 @@ prod_disc AS (
     FROM public.disciplinas
 )
 SELECT 'BLOQ_DISC_NAO_CADASTRADA' AS tipo, s.oc, s.disc_staging AS detalhe,
-       COALESCE(p.nome, 'Cadastrar antes via migracao_oc.sql') AS possivel_match
+       CASE
+           WHEN s.oc_id IS NULL THEN 'OC nao cadastrada — importar OC + disciplinas via migracao_oc.sql'
+           ELSE COALESCE(p.nome, 'Cadastrar antes via migracao_oc.sql')
+       END AS possivel_match
 FROM stg_disc s
 LEFT JOIN prod_disc p ON p.oc_id = s.oc_id AND p.disc_norm = s.disc_norm
-WHERE NOT EXISTS (
-    SELECT 1 FROM public.disciplinas d WHERE d.oc_id = s.oc_id AND d.nome = s.disc_staging
-)
+WHERE s.oc_id IS NULL
+   OR NOT EXISTS (
+       SELECT 1 FROM public.disciplinas d WHERE d.oc_id = s.oc_id AND d.nome = s.disc_staging
+   )
 UNION ALL
 SELECT 'REV_GRAFIA_DIVERGENTE_STG', TRIM(r.oc),
        STRING_AGG(DISTINCT TRIM(n.disciplina), ' | ' ORDER BY TRIM(n.disciplina)),
@@ -573,9 +619,12 @@ SELECT
     TRIM(r.oc) AS oc,
     COUNT(*) AS ja_em_producao,
     COUNT(*) FILTER (
-        WHERE COALESCE(NULLIF(TRIM(r.res_final), ''), '')  <> COALESCE(NULLIF(TRIM(m.res_final), ''), '')
-           OR COALESCE(r.porc_faltas, -1)                  <> COALESCE(m.porc_faltas, -1)
-           OR COALESCE(NULLIF(TRIM(r.tot_faltas), ''), '') <> COALESCE(NULLIF(TRIM(m.tot_faltas), ''), '')
+        WHERE COALESCE(NULLIF(TRIM(r.res_final), ''), '')   <> COALESCE(NULLIF(TRIM(m.res_final), ''), '')
+           OR COALESCE(r.porc_faltas, -1)                   <> COALESCE(m.porc_faltas, -1)
+           OR COALESCE(NULLIF(TRIM(r.tot_faltas), ''), '')  <> COALESCE(NULLIF(TRIM(m.tot_faltas), ''), '')
+           OR COALESCE(NULLIF(TRIM(r.ch_anual), ''), '')    <> COALESCE(NULLIF(TRIM(m.ch_anual), ''), '')
+           OR COALESCE(r.dias_letivos, -1)                  <> COALESCE(m.dias_letivos, -1)
+           OR COALESCE(NULLIF(TRIM(r.observacoes), ''), '') <> COALESCE(NULLIF(TRIM(m.observacoes), ''), '')
     ) AS com_valor_divergente
 FROM public.staging_resultado r
 JOIN public.ocs o        ON o.codigo       = TRIM(r.oc)
@@ -595,6 +644,7 @@ SELECT
     COUNT(*),
     COUNT(*) FILTER (
         WHERE COALESCE(NULLIF(TRIM(n.nota), ''), '') <> COALESCE(NULLIF(TRIM(nt.nota), ''), '')
+           OR COALESCE(NULLIF(TRIM(n.ch), ''), '')   <> COALESCE(NULLIF(TRIM(nt.ch), ''), '')
            OR COALESCE(n.falta, -1)                  <> COALESCE(nt.falta, -1)
     )
 FROM public.staging_notas n
@@ -662,7 +712,7 @@ ORDER BY tipo, ano, turma, estudante;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [10] DETALHE C16: VALORES FORA DA FAIXA OU NOTA COM DECIMAL'
+\echo ' [10] DETALHE C16 (BLOQUEANTE): VALORES FORA DA FAIXA OU NOTA COM DECIMAL'
 \echo '      Esperado: 0 linhas (padrao da escola: nota inteira 0..100).'
 \echo '=============================================================================='
 SELECT 'NOTA_FORA_0_100' AS tipo, ano, TRIM(turma) AS turma, TRIM(estudante) AS estudante,
@@ -741,30 +791,31 @@ WITH cfg AS (
         || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
         || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
         || chr(353) || chr(339) || chr(382) || chr(376) || ']'
-        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_sujeira,
-        chr(65533)
-        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
-        || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
-        || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
-        || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
-        || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
-        || chr(353) || chr(339) || chr(382) || chr(376) || ']'
-        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_encoding
+        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_sujeira
 )
 SELECT 'staging_resultado' AS origem, turma, estudante,
        COALESCE(oc, '')
-       || CASE WHEN COALESCE(res_final, '') ~ cfg.re_sujeira THEN ' [res_final]' ELSE '' END
-       || CASE WHEN COALESCE(observacoes, '') ~ cfg.re_encoding THEN ' [observacoes]' ELSE '' END AS detalhe
+       || CASE WHEN COALESCE(res_final, '')  ~ cfg.re_sujeira THEN ' [res_final]'  ELSE '' END
+       || CASE WHEN COALESCE(ch_anual, '')   ~ cfg.re_sujeira THEN ' [ch_anual]'   ELSE '' END
+       || CASE WHEN COALESCE(tot_faltas, '') ~ cfg.re_sujeira THEN ' [tot_faltas]' ELSE '' END AS detalhe
 FROM public.staging_resultado, cfg
 WHERE estudante ~ cfg.re_sujeira
    OR turma ~ cfg.re_sujeira
    OR oc ~ cfg.re_sujeira
    OR COALESCE(res_final, '') ~ cfg.re_sujeira
-   OR COALESCE(observacoes, '') ~ cfg.re_encoding
+   OR COALESCE(ch_anual, '') ~ cfg.re_sujeira
+   OR COALESCE(tot_faltas, '') ~ cfg.re_sujeira
 UNION ALL
-SELECT DISTINCT 'staging_notas', turma, estudante, disciplina
+SELECT DISTINCT 'staging_notas', turma, estudante,
+       disciplina
+       || CASE WHEN COALESCE(nota, '') ~ cfg.re_sujeira THEN ' [nota]' ELSE '' END
+       || CASE WHEN COALESCE(ch, '')   ~ cfg.re_sujeira THEN ' [ch]'   ELSE '' END
 FROM public.staging_notas, cfg
-WHERE estudante ~ cfg.re_sujeira OR turma ~ cfg.re_sujeira OR disciplina ~ cfg.re_sujeira
+WHERE estudante ~ cfg.re_sujeira
+   OR turma ~ cfg.re_sujeira
+   OR disciplina ~ cfg.re_sujeira
+   OR COALESCE(nota, '') ~ cfg.re_sujeira
+   OR COALESCE(ch, '') ~ cfg.re_sujeira
 UNION ALL
 SELECT 'staging_sistec', COALESCE(cd_sistec, ''), COALESCE(estudante, ''),
        COALESCE(ciclo, '') || ' | ' || COALESCE(curso, '')
@@ -777,7 +828,28 @@ ORDER BY origem, turma, estudante;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [13] PADRONIZACAO DE VALORES: res_final E NOTAS NAO NUMERICAS'
+\echo ' [13] DETALHE C20 (REVISAR): POSSIVEL ENCODING OU BOM EM OBSERVACOES'
+\echo '      Nao bloqueia a migracao; confira visualmente se ha texto corrompido.'
+\echo '=============================================================================='
+WITH cfg AS (
+    SELECT
+        chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
+        || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
+        || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
+        || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
+        || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
+        || chr(353) || chr(339) || chr(382) || chr(376) || ']'
+        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_encoding
+)
+SELECT ano, TRIM(turma) AS turma, TRIM(estudante) AS estudante, observacoes
+FROM public.staging_resultado, cfg
+WHERE COALESCE(observacoes, '') ~ cfg.re_encoding
+ORDER BY ano, turma, estudante;
+
+\echo ''
+\echo '=============================================================================='
+\echo ' [14] PADRONIZACAO DE VALORES: res_final E NOTAS NAO NUMERICAS'
 \echo '      Confira se todas as siglas e conceitos seguem o padrao da escola.'
 \echo '=============================================================================='
 SELECT 'res_final' AS campo, COALESCE(NULLIF(TRIM(res_final), ''), '(VAZIO)') AS valor, COUNT(*) AS qtd
