@@ -13,6 +13,8 @@
     \set dry_run true
 \endif
 
+ANALYZE public.staging_resultado, public.staging_notas, public.staging_sistec;
+
 BEGIN;
 SELECT set_config('migracao.dry_run', :'dry_run', true) AS dry_run_configurado;
 
@@ -25,16 +27,6 @@ DECLARE
 
     v_re_sujeira         TEXT :=
         E'[\r\n\t]| {2,}|' || chr(160) || '|' || chr(65533)
-        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
-        || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
-        || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
-        || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
-        || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
-        || chr(353) || chr(339) || chr(382) || chr(376) || ']'
-        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']';
-
-    v_re_encoding        TEXT :=
-        chr(65533)
         || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
         || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
         || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
@@ -58,6 +50,10 @@ DECLARE
     v_stg_sistec_validos INT;
     v_mat_conferidas     INT;
     v_not_conferidas     INT;
+    v_mat_puladas        INT;
+    v_not_puladas        INT;
+    v_mat_div            INT;
+    v_not_div            INT;
     v_sistec_conferidos  INT;
 BEGIN
     SET LOCAL lock_timeout = '10s';
@@ -106,26 +102,30 @@ BEGIN
     END IF;
 
     -- 0.3.1 Sujeira, BOM, invisiveis ou encoding corrompido
+    --       (observacoes e apenas revisada na auditoria C20 para evitar falso positivo)
     SELECT COUNT(*) INTO v_err_count
     FROM public.staging_resultado
     WHERE estudante ~ v_re_sujeira
        OR turma     ~ v_re_sujeira
        OR oc        ~ v_re_sujeira
-       OR COALESCE(res_final, '')   ~ v_re_sujeira
-       OR COALESCE(observacoes, '') ~ v_re_encoding;
+       OR COALESCE(res_final, '')  ~ v_re_sujeira
+       OR COALESCE(ch_anual, '')   ~ v_re_sujeira
+       OR COALESCE(tot_faltas, '') ~ v_re_sujeira;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_resultado possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido (inclui res_final/observacoes).', v_err_count;
+        RAISE EXCEPTION '[ABORTADO] staging_resultado possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido (inclui res_final/ch_anual/tot_faltas).', v_err_count;
     END IF;
 
     SELECT COUNT(*) INTO v_err_count
     FROM public.staging_notas
     WHERE estudante  ~ v_re_sujeira
        OR turma      ~ v_re_sujeira
-       OR disciplina ~ v_re_sujeira;
+       OR disciplina ~ v_re_sujeira
+       OR COALESCE(nota, '') ~ v_re_sujeira
+       OR COALESCE(ch, '')   ~ v_re_sujeira;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido.', v_err_count;
+        RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido (inclui nota/ch).', v_err_count;
     END IF;
 
     SELECT COUNT(*) INTO v_err_count
@@ -137,6 +137,29 @@ BEGIN
 
     IF v_err_count > 0 THEN
         RAISE EXCEPTION '[ABORTADO] staging_sistec possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido.', v_err_count;
+    END IF;
+
+    -- 0.3.2 Faixas numericas e padrao inteiro de nota (espelha C16 bloqueante)
+    SELECT COUNT(*) INTO v_err_count
+    FROM public.staging_notas
+    WHERE (CASE WHEN TRIM(nota) ~ '^-?[0-9]+([.,][0-9]+)?$'
+                THEN REPLACE(TRIM(nota), ',', '.')::numeric END) NOT BETWEEN 0 AND 100
+       OR TRIM(nota) ~ '^-?[0-9]+[.,][0-9]+$'
+       OR (falta IS NOT NULL AND falta < 0);
+
+    IF v_err_count > 0 THEN
+        RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) com nota fora de 0..100, nota decimal ou falta negativa (veja quadro [10] da auditoria).', v_err_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_err_count
+    FROM public.staging_resultado
+    WHERE (porc_faltas IS NOT NULL AND (porc_faltas < 0 OR porc_faltas > 100))
+       OR (dias_letivos IS NOT NULL AND (dias_letivos <= 0 OR dias_letivos > 366))
+       OR (CASE WHEN TRIM(tot_faltas) ~ '^-?[0-9]+([.,][0-9]+)?$'
+                THEN REPLACE(TRIM(tot_faltas), ',', '.')::numeric END) < 0;
+
+    IF v_err_count > 0 THEN
+        RAISE EXCEPTION '[ABORTADO] staging_resultado possui % linha(s) com porc_faltas fora de 0..100, dias_letivos invalido ou tot_faltas negativo (veja quadro [10] da auditoria).', v_err_count;
     END IF;
 
     -- 0.4 Duplicidade interna na staging_resultado (mesmo aluno + turma + ano)
@@ -324,7 +347,7 @@ BEGIN
         RAISE EXCEPTION '[ABORTADO] public.disciplinas ja possui % duplicata(s) em (oc_id, nome).', v_err_count;
     END IF;
 
-    RAISE NOTICE '[ETAPA 0] Pre-validacoes aprovadas (OCs e disciplinas confirmadas em producao).';
+    RAISE NOTICE '[ETAPA 0] Pre-validacoes aprovadas (OCs, disciplinas e faixas confirmadas).';
 
     -- ==========================================================================
     -- 1. IMPORTAR ESTUDANTES NOVOS
@@ -464,7 +487,17 @@ BEGIN
     -- ==========================================================================
     SELECT COUNT(*) INTO v_stg_not_total FROM public.staging_notas;
 
-    SELECT COUNT(*) INTO v_mat_conferidas
+    SELECT
+        COUNT(*),
+        COUNT(*) FILTER (
+            WHERE COALESCE(NULLIF(TRIM(r.res_final), ''), '')   <> COALESCE(NULLIF(TRIM(m.res_final), ''), '')
+               OR COALESCE(r.porc_faltas, -1)                   <> COALESCE(m.porc_faltas, -1)
+               OR COALESCE(NULLIF(TRIM(r.tot_faltas), ''), '')  <> COALESCE(NULLIF(TRIM(m.tot_faltas), ''), '')
+               OR COALESCE(NULLIF(TRIM(r.ch_anual), ''), '')    <> COALESCE(NULLIF(TRIM(m.ch_anual), ''), '')
+               OR COALESCE(r.dias_letivos, -1)                  <> COALESCE(m.dias_letivos, -1)
+               OR COALESCE(NULLIF(TRIM(r.observacoes), ''), '') <> COALESCE(NULLIF(TRIM(m.observacoes), ''), '')
+        )
+    INTO v_mat_conferidas, v_mat_div
     FROM public.staging_resultado r
     JOIN public.ocs o        ON o.codigo       = TRIM(r.oc)
     JOIN public.estudantes e ON e.nome         = TRIM(r.estudante)
@@ -474,7 +507,14 @@ BEGIN
     JOIN public.matriculas m ON m.estudante_id = e.id
                             AND m.turma_id     = t.id;
 
-    SELECT COUNT(*) INTO v_not_conferidas
+    SELECT
+        COUNT(*),
+        COUNT(*) FILTER (
+            WHERE COALESCE(NULLIF(TRIM(n.nota), ''), '') <> COALESCE(NULLIF(TRIM(nt.nota), ''), '')
+               OR COALESCE(NULLIF(TRIM(n.ch), ''), '')   <> COALESCE(NULLIF(TRIM(nt.ch), ''), '')
+               OR COALESCE(n.falta, -1)                  <> COALESCE(nt.falta, -1)
+        )
+    INTO v_not_conferidas, v_not_div
     FROM public.staging_notas n
     JOIN public.staging_resultado r
       ON r.ano             = n.ano
@@ -494,6 +534,19 @@ BEGIN
 
     RAISE NOTICE '[ETAPA 5] Conferencia Matriculas: % de % presentes em producao.', v_mat_conferidas, v_stg_res_total;
     RAISE NOTICE '[ETAPA 5] Conferencia Notas:      % de % presentes em producao.', v_not_conferidas, v_stg_not_total;
+
+    v_mat_puladas := v_stg_res_total - v_matriculas_ins;
+    v_not_puladas := v_stg_not_total - v_notas_ins;
+
+    IF v_mat_puladas > 0 THEN
+        RAISE NOTICE '[AVISO] % matricula(s) ja existia(m) em producao e foi(ram) pulada(s) sem sobrescrever (% com valor divergente).',
+                     v_mat_puladas, v_mat_div;
+    END IF;
+
+    IF v_not_puladas > 0 THEN
+        RAISE NOTICE '[AVISO] % nota(s) ja existia(m) em producao e foi(ram) pulada(s) sem sobrescrever (% com valor divergente).',
+                     v_not_puladas, v_not_div;
+    END IF;
 
     IF v_mat_conferidas <> v_stg_res_total THEN
         RAISE EXCEPTION '[ABORTADO] Divergencia na reconciliacao de matriculas (% conferidas vs % na staging).', v_mat_conferidas, v_stg_res_total;
