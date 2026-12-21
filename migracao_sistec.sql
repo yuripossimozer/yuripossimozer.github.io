@@ -1,19 +1,31 @@
 \encoding UTF8
+\set ON_ERROR_STOP on
 
 -- ==============================================================================
--- SCRIPT DE MIGRACAO SISTEC: STAGING_SISTEC -> PUBLIC.ESTUDANTES (COM DRY-RUN)
--- Atualiza apenas estudantes que ja existem em producao e estao sem cd_sistec
+-- SCRIPT DE MIGRACAO SISTEC: STAGING_SISTEC -> PUBLIC.ESTUDANTES (DRY-RUN PADRAO)
+-- Preenche cd_sistec (e ciclo/curso ausentes) sem alterar valores ja gravados
+-- Dry-run (padrao): psql "STRING" -f migracao_sistec.sql
+-- Gravar em prod:   psql "STRING" -v dry_run=false -f migracao_sistec.sql
 -- ==============================================================================
+
+\if :{?dry_run}
+\else
+    \set dry_run true
+\endif
+
+BEGIN;
+SELECT set_config('migracao.dry_run', :'dry_run', true) AS dry_run_configurado;
 
 DO $$
 DECLARE
-    -- Mude para FALSE apenas apos validar os logs do DRY-RUN
-    -- TRUE -> Realizar validacoes e testes, sem aplicar alteracoes
-    -- FALSE -> Aplicar alteracoes em definitivo
-    v_dry_run        BOOLEAN := TRUE;
+    v_dry_run        BOOLEAN := COALESCE(
+        NULLIF(current_setting('migracao.dry_run', true), '')::boolean,
+        TRUE
+    );
 
     v_re_sujeira     TEXT :=
         E'[\r\n\t]| {2,}|' || chr(160) || '|' || chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
         || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
         || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
         || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
@@ -29,6 +41,13 @@ DECLARE
     v_est_upd        INT;
     v_conferidos     INT;
 BEGIN
+    SET LOCAL lock_timeout = '10s';
+    SET LOCAL statement_timeout = '5min';
+
+    IF NOT pg_try_advisory_xact_lock(hashtext('migracao_escolar_public')) THEN
+        RAISE EXCEPTION '[ABORTADO] Outra execucao de migracao ja esta em andamento. Aguarde a conclusao antes de tentar novamente.';
+    END IF;
+
     RAISE NOTICE '==========================================================';
     RAISE NOTICE ' INICIANDO MIGRACAO STAGING_SISTEC -> PUBLIC (DRY-RUN = %)', v_dry_run;
     RAISE NOTICE '==========================================================';
@@ -69,7 +88,7 @@ BEGIN
         RAISE EXCEPTION '[ABORTADO] Nenhuma linha em staging_sistec possui cd_sistec preenchido.';
     END IF;
 
-    -- 0.4 Espacos duplos, quebras de linha, NBSP ou encoding corrompido
+    -- 0.4 Espacos duplos, quebras de linha, NBSP, BOM, invisiveis ou encoding corrompido
     SELECT COUNT(*) INTO v_err_count
     FROM public.staging_sistec
     WHERE estudante ~ v_re_sujeira
@@ -78,7 +97,7 @@ BEGIN
        OR COALESCE(curso, '')     ~ v_re_sujeira;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % linha(s) com espacos duplos, quebras de linha, NBSP ou encoding corrompido.', v_err_count;
+        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido.', v_err_count;
     END IF;
 
     -- 0.5 Estudante duplicado na staging_sistec
@@ -154,18 +173,27 @@ BEGIN
     RAISE NOTICE '[ETAPA 0] Pre-validacoes aprovadas (% linha(s) valida(s) com cd_sistec).', v_stg_validos;
 
     -- ==========================================================================
-    -- 1. ATUALIZAR ESTUDANTES SEM cd_sistec
-    --    (Preserva intactos os registros que ja possuem cd_sistec em producao)
+    -- 1. ATUALIZAR ESTUDANTES (preencher cd_sistec e/ou ciclo/curso ausentes)
+    --    (Preserva cd_sistec, ciclo_sistec e curso_sistec ja preenchidos)
     -- ==========================================================================
     UPDATE public.estudantes e
     SET
-        cd_sistec    = NULLIF(TRIM(s.cd_sistec), ''),
-        ciclo_sistec = COALESCE(NULLIF(TRIM(s.ciclo), ''), e.ciclo_sistec),
-        curso_sistec = COALESCE(NULLIF(TRIM(s.curso), ''), e.curso_sistec)
+        cd_sistec    = COALESCE(NULLIF(TRIM(e.cd_sistec), ''),    NULLIF(TRIM(s.cd_sistec), '')),
+        ciclo_sistec = COALESCE(NULLIF(TRIM(e.ciclo_sistec), ''), NULLIF(TRIM(s.ciclo), '')),
+        curso_sistec = COALESCE(NULLIF(TRIM(e.curso_sistec), ''), NULLIF(TRIM(s.curso), ''))
     FROM public.staging_sistec s
     WHERE e.nome = TRIM(s.estudante)
-      AND NULLIF(TRIM(e.cd_sistec), '') IS NULL
-      AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL;
+      AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
+      AND (
+          NULLIF(TRIM(e.cd_sistec), '') IS NULL
+          OR (
+              NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '')
+              AND (
+                  (NULLIF(TRIM(e.ciclo_sistec), '') IS NULL AND NULLIF(TRIM(s.ciclo), '') IS NOT NULL)
+                  OR (NULLIF(TRIM(e.curso_sistec), '') IS NULL AND NULLIF(TRIM(s.curso), '') IS NOT NULL)
+              )
+          )
+      );
 
     GET DIAGNOSTICS v_est_upd = ROW_COUNT;
     RAISE NOTICE '[ETAPA 1] Estudantes: % registro(s) atualizado(s) com SISTEC.', v_est_upd;
@@ -197,3 +225,5 @@ BEGIN
     RAISE NOTICE ' MIGRACAO SISTEC CONCLUIDA COM SUCESSO!                   ';
     RAISE NOTICE '==========================================================';
 END $$;
+
+COMMIT;
