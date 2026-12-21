@@ -1,9 +1,10 @@
 \encoding UTF8
+\set ON_ERROR_STOP on
 
 \echo ''
 \echo '=============================================================================='
 \echo ' PAINEL RESUMO DA AUDITORIA (STAGING vs PRODUCAO - MODO ESTRITO)'
-\echo ' Escalas calibradas: nota (0 a 100) | porc_faltas (0.0 a 100.0)'
+\echo ' Escalas calibradas: nota (0 a 100 inteira) | porc_faltas (0.0 a 100.0)'
 \echo ' Legenda: [BLOQUEANTE] corrige antes de migrar | [REVISAR] conferir caso a caso'
 \echo '=============================================================================='
 \echo ''
@@ -12,12 +13,21 @@ WITH
 cfg AS (
     SELECT
         E'[\r\n\t]| {2,}|' || chr(160) || '|' || chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
         || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
         || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
         || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
         || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
         || chr(353) || chr(339) || chr(382) || chr(376) || ']'
-        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_sujeira
+        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_sujeira,
+        chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
+        || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
+        || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
+        || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
+        || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
+        || chr(353) || chr(339) || chr(382) || chr(376) || ']'
+        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_encoding
 ),
 c01_vazios AS (
     SELECT (
@@ -55,6 +65,9 @@ c04_orfas AS (
 ),
 c05_sistec_bloq AS (
     SELECT (
+        SELECT COUNT(*) FROM public.staging_sistec
+        WHERE NULLIF(TRIM(estudante), '') IS NULL
+    ) + (
         SELECT COUNT(*) FROM (
             SELECT TRIM(estudante) FROM public.staging_sistec
             WHERE NULLIF(TRIM(estudante), '') IS NOT NULL
@@ -232,6 +245,7 @@ c16_faixa AS (
         SELECT COUNT(*) FROM public.staging_notas
         WHERE (CASE WHEN TRIM(nota) ~ '^-?[0-9]+([.,][0-9]+)?$'
                     THEN REPLACE(TRIM(nota), ',', '.')::numeric END) NOT BETWEEN 0 AND 100
+           OR TRIM(nota) ~ '^-?[0-9]+[.,][0-9]+$'
            OR (falta IS NOT NULL AND falta < 0)
     ) + (
         SELECT COUNT(*) FROM public.staging_resultado
@@ -264,7 +278,11 @@ c17_variacao AS (
 c18_sujeira AS (
     SELECT (
         SELECT COUNT(*) FROM public.staging_resultado, cfg
-        WHERE estudante ~ cfg.re_sujeira OR turma ~ cfg.re_sujeira OR oc ~ cfg.re_sujeira
+        WHERE estudante ~ cfg.re_sujeira
+           OR turma ~ cfg.re_sujeira
+           OR oc ~ cfg.re_sujeira
+           OR COALESCE(res_final, '') ~ cfg.re_sujeira
+           OR COALESCE(observacoes, '') ~ cfg.re_encoding
     ) + (
         SELECT COUNT(*) FROM (
             SELECT DISTINCT turma, estudante, disciplina FROM public.staging_notas, cfg
@@ -282,6 +300,7 @@ c19_sistec_orfao AS (
     SELECT COUNT(*) AS n
     FROM public.staging_sistec s
     WHERE NULLIF(TRIM(s.estudante), '') IS NOT NULL
+      AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM public.staging_resultado r WHERE TRIM(r.estudante) = TRIM(s.estudante))
       AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(s.estudante))
 )
@@ -294,7 +313,7 @@ SELECT check_id, verificacao, qtd, status FROM (
     UNION ALL
     SELECT 4,  'C04', 'Notas orfas (sem correspondente em staging_resultado)',                                     n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c04_orfas
     UNION ALL
-    SELECT 5,  'C05', 'Conflitos em staging_sistec (duplicatas, colisao ou cd_sistec divergente)',                 n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c05_sistec_bloq
+    SELECT 5,  'C05', 'Conflitos em staging_sistec (vazio, duplicatas, colisao ou divergente)',                    n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c05_sistec_bloq
     UNION ALL
     SELECT 6,  'C06', 'Estudantes novos com possivel match em producao (grafia ou nome parecido)',                 n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c06_est_match
     UNION ALL
@@ -316,13 +335,13 @@ SELECT check_id, verificacao, qtd, status FROM (
     UNION ALL
     SELECT 15, 'C15', 'Alunos aprovados (AP) com campo nota vazio',                                                n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c15_ap_nota_vazia
     UNION ALL
-    SELECT 16, 'C16', 'Valores fora da faixa (nota 0..100, porc_faltas 0..100, negativos)',                        n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c16_faixa
+    SELECT 16, 'C16', 'Valores fora da faixa ou nota decimal (nota 0..100 inteira, porc_faltas 0..100)',           n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c16_faixa
     UNION ALL
     SELECT 17, 'C17', 'Variacao de dias_letivos/ch_anual na turma ou ch na disciplina',                            n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c17_variacao
     UNION ALL
-    SELECT 18, 'C18', 'Espacos duplos, quebras de linha, NBSP ou encoding corrompido',                             n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c18_sujeira
+    SELECT 18, 'C18', 'Sujeira, BOM, invisiveis ou encoding corrompido (inclui res_final/obs)',                    n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c18_sujeira
     UNION ALL
-    SELECT 19, 'C19', 'staging_sistec: aluno sem correspondencia em staging_resultado nem producao',               n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c19_sistec_orfao
+    SELECT 19, 'C19', 'staging_sistec: aluno com cd_sistec sem match em staging_resultado nem prod',               n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c19_sistec_orfao
 ) resumo
 ORDER BY ord;
 
@@ -381,10 +400,14 @@ ORDER BY tipo, ano, turma, estudante;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [3] DETALHE C05 (BLOQ) e C19 (REV): CONFLITOS E ORFAOS NA STAGING_SISTEC'
+\echo ' [3] DETALHE C05 e C19 (BLOQUEANTES): CONFLITOS E ORFAOS NA STAGING_SISTEC'
 \echo '     Esperado: 0 linhas. Qualquer item BLOQ_* impede a migracao.'
 \echo '=============================================================================='
-SELECT 'BLOQ_DUP_ESTUDANTE' AS tipo, TRIM(estudante) AS estudante, '' AS cd_staging, '' AS info_prod
+SELECT 'BLOQ_ESTUDANTE_VAZIO' AS tipo, '(VAZIO)' AS estudante, COALESCE(cd_sistec, '') AS cd_staging, 'Campo estudante vazio' AS info_prod
+FROM public.staging_sistec
+WHERE NULLIF(TRIM(estudante), '') IS NULL
+UNION ALL
+SELECT 'BLOQ_DUP_ESTUDANTE', TRIM(estudante), '', ''
 FROM public.staging_sistec
 WHERE NULLIF(TRIM(estudante), '') IS NOT NULL
 GROUP BY TRIM(estudante) HAVING COUNT(*) > 1
@@ -406,9 +429,10 @@ WHERE NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
   AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
   AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '')
 UNION ALL
-SELECT 'REV_ORFAO_IGNORADO', TRIM(s.estudante), COALESCE(s.cd_sistec, ''), 'Nao existe em resultado nem prod'
+SELECT 'BLOQ_ORFAO_SISTEC', TRIM(s.estudante), NULLIF(TRIM(s.cd_sistec), ''), 'Nao existe em resultado nem prod'
 FROM public.staging_sistec s
 WHERE NULLIF(TRIM(s.estudante), '') IS NOT NULL
+  AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM public.staging_resultado r WHERE TRIM(r.estudante) = TRIM(s.estudante))
   AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(s.estudante))
 ORDER BY tipo, estudante;
@@ -638,14 +662,19 @@ ORDER BY tipo, ano, turma, estudante;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [10] DETALHE C16: VALORES FORA DA FAIXA (NOTA 0..100, PORC_FALTAS 0..100)'
-\echo '      Esperado: 0 linhas.'
+\echo ' [10] DETALHE C16: VALORES FORA DA FAIXA OU NOTA COM DECIMAL'
+\echo '      Esperado: 0 linhas (padrao da escola: nota inteira 0..100).'
 \echo '=============================================================================='
 SELECT 'NOTA_FORA_0_100' AS tipo, ano, TRIM(turma) AS turma, TRIM(estudante) AS estudante,
        TRIM(disciplina) || ' -> nota=' || nota AS detalhe
 FROM public.staging_notas
 WHERE (CASE WHEN TRIM(nota) ~ '^-?[0-9]+([.,][0-9]+)?$'
             THEN REPLACE(TRIM(nota), ',', '.')::numeric END) NOT BETWEEN 0 AND 100
+UNION ALL
+SELECT 'NOTA_COM_DECIMAL', ano, TRIM(turma), TRIM(estudante),
+       TRIM(disciplina) || ' -> nota=' || nota
+FROM public.staging_notas
+WHERE TRIM(nota) ~ '^-?[0-9]+[.,][0-9]+$'
 UNION ALL
 SELECT 'FALTA_NEGATIVA', ano, TRIM(turma), TRIM(estudante),
        TRIM(disciplina) || ' -> falta=' || falta::text
@@ -700,22 +729,38 @@ ORDER BY tipo, ano, turma, detalhe;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [12] DETALHE C18 (BLOQUEANTE): ESPACOS DUPLOS, QUEBRAS, NBSP OU ENCODING'
+\echo ' [12] DETALHE C18 (BLOQUEANTE): SUJEIRA, BOM, INVISIVEIS OU ENCODING'
 \echo '      Esperado: 0 linhas. Qualquer linha aqui impede a migracao.'
 \echo '=============================================================================='
 WITH cfg AS (
     SELECT
         E'[\r\n\t]| {2,}|' || chr(160) || '|' || chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
         || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
         || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
         || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
         || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
         || chr(353) || chr(339) || chr(382) || chr(376) || ']'
-        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_sujeira
+        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_sujeira,
+        chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
+        || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
+        || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
+        || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
+        || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
+        || chr(353) || chr(339) || chr(382) || chr(376) || ']'
+        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']' AS re_encoding
 )
-SELECT 'staging_resultado' AS origem, turma, estudante, oc AS detalhe
+SELECT 'staging_resultado' AS origem, turma, estudante,
+       COALESCE(oc, '')
+       || CASE WHEN COALESCE(res_final, '') ~ cfg.re_sujeira THEN ' [res_final]' ELSE '' END
+       || CASE WHEN COALESCE(observacoes, '') ~ cfg.re_encoding THEN ' [observacoes]' ELSE '' END AS detalhe
 FROM public.staging_resultado, cfg
-WHERE estudante ~ cfg.re_sujeira OR turma ~ cfg.re_sujeira OR oc ~ cfg.re_sujeira
+WHERE estudante ~ cfg.re_sujeira
+   OR turma ~ cfg.re_sujeira
+   OR oc ~ cfg.re_sujeira
+   OR COALESCE(res_final, '') ~ cfg.re_sujeira
+   OR COALESCE(observacoes, '') ~ cfg.re_encoding
 UNION ALL
 SELECT DISTINCT 'staging_notas', turma, estudante, disciplina
 FROM public.staging_notas, cfg
