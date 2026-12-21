@@ -1,18 +1,30 @@
 \encoding UTF8
+\set ON_ERROR_STOP on
 
 -- ==============================================================================
--- SCRIPT DE MIGRACAO DE OCs E DISCIPLINAS: STAGING_OC -> PUBLIC (COM DRY-RUN)
+-- SCRIPT DE MIGRACAO DE OCs E DISCIPLINAS: STAGING_OC -> PUBLIC (DRY-RUN PADRAO)
+-- Dry-run (padrao): psql "STRING" -f migracao_oc.sql
+-- Gravar em prod:   psql "STRING" -v dry_run=false -f migracao_oc.sql
 -- ==============================================================================
+
+\if :{?dry_run}
+\else
+    \set dry_run true
+\endif
+
+BEGIN;
+SELECT set_config('migracao.dry_run', :'dry_run', true) AS dry_run_configurado;
 
 DO $$
 DECLARE
-    -- Mude para FALSE apenas apos validar os logs do DRY-RUN
-    -- TRUE -> Realizar validacoes e testes, sem aplicar alteracoes
-    -- FALSE -> Aplicar alteracoes em definitivo
-    v_dry_run          BOOLEAN := TRUE;
+    v_dry_run          BOOLEAN := COALESCE(
+        NULLIF(current_setting('migracao.dry_run', true), '')::boolean,
+        TRUE
+    );
 
     v_re_sujeira       TEXT :=
         E'[\r\n\t]| {2,}|' || chr(160) || '|' || chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
         || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
         || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
         || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
@@ -30,6 +42,13 @@ DECLARE
     v_stg_total        INT;
     v_disc_conferidas  INT;
 BEGIN
+    SET LOCAL lock_timeout = '10s';
+    SET LOCAL statement_timeout = '5min';
+
+    IF NOT pg_try_advisory_xact_lock(hashtext('migracao_escolar_public')) THEN
+        RAISE EXCEPTION '[ABORTADO] Outra execucao de migracao ja esta em andamento. Aguarde a conclusao antes de tentar novamente.';
+    END IF;
+
     RAISE NOTICE '==========================================================';
     RAISE NOTICE ' INICIANDO MIGRACAO STAGING_OC -> PUBLIC (DRY-RUN = %)', v_dry_run;
     RAISE NOTICE '==========================================================';
@@ -64,14 +83,14 @@ BEGIN
         RAISE NOTICE '[AVISO] staging_oc possui % disciplina(s) com ordem NULL (confirme se e intencional).', v_sem_ordem;
     END IF;
 
-    -- 0.4 Espacos duplos, quebras de linha, NBSP ou encoding corrompido (mojibake)
+    -- 0.4 Espacos duplos, quebras de linha, NBSP, BOM, invisiveis ou encoding corrompido
     SELECT COUNT(*) INTO v_err_count
     FROM public.staging_oc
     WHERE oc ~ v_re_sujeira
        OR disciplina ~ v_re_sujeira;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_oc possui % linha(s) com espacos duplos, quebras de linha, NBSP ou encoding corrompido.', v_err_count;
+        RAISE EXCEPTION '[ABORTADO] staging_oc possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido.', v_err_count;
     END IF;
 
     -- 0.5 Disciplina duplicada dentro da mesma OC na staging_oc (ignorando acento/caixa)
@@ -270,3 +289,5 @@ BEGIN
     RAISE NOTICE ' MIGRACAO DE OCs CONCLUIDA COM SUCESSO!                   ';
     RAISE NOTICE '==========================================================';
 END $$;
+
+COMMIT;
