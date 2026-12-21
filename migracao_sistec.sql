@@ -13,6 +13,8 @@
     \set dry_run true
 \endif
 
+ANALYZE public.staging_sistec;
+
 BEGIN;
 SELECT set_config('migracao.dry_run', :'dry_run', true) AS dry_run_configurado;
 
