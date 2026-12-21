@@ -1,19 +1,31 @@
 \encoding UTF8
+\set ON_ERROR_STOP on
 
 -- ==============================================================================
--- SCRIPT DE MIGRACAO ANUAL: STAGING -> PUBLIC (MODO ESTRITO + DRY-RUN)
+-- SCRIPT DE MIGRACAO ANUAL: STAGING -> PUBLIC (MODO ESTRITO + DRY-RUN PADRAO)
 -- Nao cria OCs nem disciplinas: exige que ambas ja existam via migracao_oc.sql
+-- Dry-run (padrao): psql "STRING" -f migracao_anual.sql
+-- Gravar em prod:   psql "STRING" -v dry_run=false -f migracao_anual.sql
 -- ==============================================================================
+
+\if :{?dry_run}
+\else
+    \set dry_run true
+\endif
+
+BEGIN;
+SELECT set_config('migracao.dry_run', :'dry_run', true) AS dry_run_configurado;
 
 DO $$
 DECLARE
-    -- Mude para FALSE apenas apos validar os logs do DRY-RUN
-    -- TRUE -> Realizar validacoes e testes, sem aplicar alteracoes
-    -- FALSE -> Aplicar alteracoes em definitivo
-    v_dry_run          BOOLEAN := TRUE;
+    v_dry_run            BOOLEAN := COALESCE(
+        NULLIF(current_setting('migracao.dry_run', true), '')::boolean,
+        TRUE
+    );
 
-    v_re_sujeira       TEXT :=
+    v_re_sujeira         TEXT :=
         E'[\r\n\t]| {2,}|' || chr(160) || '|' || chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
         || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
         || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
         || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
@@ -21,19 +33,40 @@ DECLARE
         || chr(353) || chr(339) || chr(382) || chr(376) || ']'
         || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']';
 
-    v_err_count        INT;
-    v_err_detalhe      TEXT;
-    v_estudantes_ins   INT;
-    v_estudantes_upd   INT;
-    v_turmas_ins       INT;
-    v_matriculas_ins   INT;
-    v_notas_ins        INT;
+    v_re_encoding        TEXT :=
+        chr(65533)
+        || '|' || chr(65279) || '|' || chr(8203) || '|' || chr(8204) || '|' || chr(8205)
+        || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
+        || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
+        || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
+        || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
+        || chr(353) || chr(339) || chr(382) || chr(376) || ']'
+        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']';
 
-    v_stg_res_total    INT;
-    v_stg_not_total    INT;
-    v_mat_conferidas   INT;
-    v_not_conferidas   INT;
+    v_err_count          INT;
+    v_err_detalhe        TEXT;
+    v_estudantes_ins     INT;
+    v_estudantes_upd     INT;
+    v_turmas_ins         INT;
+    v_matriculas_ins     INT;
+    v_notas_ins          INT;
+
+    v_stg_res_total      INT;
+    v_stg_not_total      INT;
+    v_stg_sistec_total   INT;
+    v_stg_sistec_sem_cd  INT;
+    v_stg_sistec_validos INT;
+    v_mat_conferidas     INT;
+    v_not_conferidas     INT;
+    v_sistec_conferidos  INT;
 BEGIN
+    SET LOCAL lock_timeout = '10s';
+    SET LOCAL statement_timeout = '5min';
+
+    IF NOT pg_try_advisory_xact_lock(hashtext('migracao_escolar_public')) THEN
+        RAISE EXCEPTION '[ABORTADO] Outra execucao de migracao ja esta em andamento. Aguarde a conclusao antes de tentar novamente.';
+    END IF;
+
     RAISE NOTICE '==========================================================';
     RAISE NOTICE ' INICIANDO MIGRACAO STAGING -> PUBLIC (DRY-RUN = %)', v_dry_run;
     RAISE NOTICE '==========================================================';
@@ -72,15 +105,17 @@ BEGIN
         RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) com ano, turma, estudante ou disciplina vazios.', v_err_count;
     END IF;
 
-    -- 0.3.1 Espacos duplos, quebras de linha, NBSP ou encoding corrompido (mojibake)
+    -- 0.3.1 Sujeira, BOM, invisiveis ou encoding corrompido
     SELECT COUNT(*) INTO v_err_count
     FROM public.staging_resultado
     WHERE estudante ~ v_re_sujeira
        OR turma     ~ v_re_sujeira
-       OR oc        ~ v_re_sujeira;
+       OR oc        ~ v_re_sujeira
+       OR COALESCE(res_final, '')   ~ v_re_sujeira
+       OR COALESCE(observacoes, '') ~ v_re_encoding;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_resultado possui % linha(s) com espacos duplos, quebras de linha, NBSP ou encoding corrompido.', v_err_count;
+        RAISE EXCEPTION '[ABORTADO] staging_resultado possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido (inclui res_final/observacoes).', v_err_count;
     END IF;
 
     SELECT COUNT(*) INTO v_err_count
@@ -90,7 +125,7 @@ BEGIN
        OR disciplina ~ v_re_sujeira;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) com espacos duplos, quebras de linha, NBSP ou encoding corrompido.', v_err_count;
+        RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido.', v_err_count;
     END IF;
 
     SELECT COUNT(*) INTO v_err_count
@@ -101,7 +136,7 @@ BEGIN
        OR COALESCE(curso, '')     ~ v_re_sujeira;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % linha(s) com espacos duplos, quebras de linha, NBSP ou encoding corrompido.', v_err_count;
+        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % linha(s) com sujeira, BOM, invisiveis ou encoding corrompido.', v_err_count;
     END IF;
 
     -- 0.4 Duplicidade interna na staging_resultado (mesmo aluno + turma + ano)
@@ -141,55 +176,91 @@ BEGIN
         RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) sem correspondencia em staging_resultado.', v_err_count;
     END IF;
 
-    -- 0.7 Duplicidade, colisao ou divergencia na staging_sistec
-    SELECT COUNT(*) INTO v_err_count FROM (
-        SELECT TRIM(estudante)
+    -- 0.7 Validacao rigorosa na staging_sistec (quando populada na Fase 2)
+    SELECT COUNT(*) INTO v_stg_sistec_total FROM public.staging_sistec;
+    v_stg_sistec_validos := 0;
+
+    IF v_stg_sistec_total > 0 THEN
+        SELECT COUNT(*) INTO v_err_count
         FROM public.staging_sistec
-        WHERE NULLIF(TRIM(estudante), '') IS NOT NULL
-        GROUP BY TRIM(estudante)
-        HAVING COUNT(*) > 1
-    ) t;
+        WHERE NULLIF(TRIM(estudante), '') IS NULL;
 
-    IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % estudante(s) duplicado(s).', v_err_count;
-    END IF;
+        IF v_err_count > 0 THEN
+            RAISE EXCEPTION '[ABORTADO] staging_sistec possui % linha(s) com campo estudante vazio.', v_err_count;
+        END IF;
 
-    SELECT COUNT(*) INTO v_err_count FROM (
-        SELECT NULLIF(TRIM(cd_sistec), '') AS cd
+        SELECT COUNT(*) INTO v_stg_sistec_sem_cd
         FROM public.staging_sistec
-        WHERE NULLIF(TRIM(cd_sistec), '') IS NOT NULL
-        GROUP BY NULLIF(TRIM(cd_sistec), '')
-        HAVING COUNT(*) > 1
-    ) t;
+        WHERE NULLIF(TRIM(cd_sistec), '') IS NULL;
 
-    IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % cd_sistec duplicado(s).', v_err_count;
-    END IF;
+        IF v_stg_sistec_sem_cd > 0 THEN
+            RAISE NOTICE '[AVISO] % linha(s) em staging_sistec estao sem cd_sistec e serao ignoradas.', v_stg_sistec_sem_cd;
+        END IF;
 
-    SELECT COUNT(*), LEFT(STRING_AGG(item, '; ' ORDER BY item), 400)
-    INTO v_err_count, v_err_detalhe
-    FROM (
-        SELECT NULLIF(TRIM(s.cd_sistec), '') || ' (staging: ' || TRIM(s.estudante) || ' vs prod: ' || e.nome || ')' AS item
+        SELECT COUNT(*) INTO v_stg_sistec_validos
+        FROM public.staging_sistec
+        WHERE NULLIF(TRIM(cd_sistec), '') IS NOT NULL;
+
+        SELECT COUNT(*) INTO v_err_count FROM (
+            SELECT TRIM(estudante)
+            FROM public.staging_sistec
+            WHERE NULLIF(TRIM(estudante), '') IS NOT NULL
+            GROUP BY TRIM(estudante)
+            HAVING COUNT(*) > 1
+        ) t;
+
+        IF v_err_count > 0 THEN
+            RAISE EXCEPTION '[ABORTADO] staging_sistec possui % estudante(s) duplicado(s).', v_err_count;
+        END IF;
+
+        SELECT COUNT(*) INTO v_err_count FROM (
+            SELECT NULLIF(TRIM(cd_sistec), '') AS cd
+            FROM public.staging_sistec
+            WHERE NULLIF(TRIM(cd_sistec), '') IS NOT NULL
+            GROUP BY NULLIF(TRIM(cd_sistec), '')
+            HAVING COUNT(*) > 1
+        ) t;
+
+        IF v_err_count > 0 THEN
+            RAISE EXCEPTION '[ABORTADO] staging_sistec possui % cd_sistec duplicado(s).', v_err_count;
+        END IF;
+
+        SELECT COUNT(*), LEFT(STRING_AGG(item, '; ' ORDER BY item), 400)
+        INTO v_err_count, v_err_detalhe
+        FROM (
+            SELECT NULLIF(TRIM(s.cd_sistec), '') || ' (staging: ' || TRIM(s.estudante) || ' vs prod: ' || e.nome || ')' AS item
+            FROM public.staging_sistec s
+            JOIN public.estudantes e
+              ON NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '')
+            WHERE e.nome <> TRIM(s.estudante)
+        ) t;
+
+        IF v_err_count > 0 THEN
+            RAISE EXCEPTION '[ABORTADO] staging_sistec possui % cd_sistec ja associado a outro estudante em producao: %', v_err_count, v_err_detalhe;
+        END IF;
+
+        SELECT COUNT(*), LEFT(STRING_AGG(e.nome || ' (prod=' || e.cd_sistec || ', stg=' || TRIM(s.cd_sistec) || ')', '; ' ORDER BY e.nome), 400)
+        INTO v_err_count, v_err_detalhe
         FROM public.staging_sistec s
-        JOIN public.estudantes e
-          ON NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '')
-        WHERE e.nome <> TRIM(s.estudante)
-    ) t;
+        JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
+        WHERE NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
+          AND NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
+          AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '');
 
-    IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % cd_sistec ja associado a outro estudante em producao: %', v_err_count, v_err_detalhe;
-    END IF;
+        IF v_err_count > 0 THEN
+            RAISE EXCEPTION '[ABORTADO] staging_sistec tenta atribuir outro cd_sistec a % estudante(s) que ja possui(em) codigo em producao: %', v_err_count, v_err_detalhe;
+        END IF;
 
-    SELECT COUNT(*), LEFT(STRING_AGG(e.nome || ' (prod=' || e.cd_sistec || ', stg=' || TRIM(s.cd_sistec) || ')', '; ' ORDER BY e.nome), 400)
-    INTO v_err_count, v_err_detalhe
-    FROM public.staging_sistec s
-    JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
-    WHERE NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
-      AND NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
-      AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '');
+        SELECT COUNT(*), LEFT(STRING_AGG(TRIM(s.estudante), ', ' ORDER BY TRIM(s.estudante)), 400)
+        INTO v_err_count, v_err_detalhe
+        FROM public.staging_sistec s
+        WHERE NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM public.staging_resultado r WHERE TRIM(r.estudante) = TRIM(s.estudante))
+          AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(s.estudante));
 
-    IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_sistec tenta atribuir outro cd_sistec a % estudante(s) que ja possui(em) codigo em producao: %', v_err_count, v_err_detalhe;
+        IF v_err_count > 0 THEN
+            RAISE EXCEPTION '[ABORTADO] % estudante(s) com cd_sistec em staging_sistec nao encontrado(s) em staging_resultado nem em public.estudantes: %', v_err_count, v_err_detalhe;
+        END IF;
     END IF;
 
     -- 0.8 Todas as OCs da staging_resultado devem ja existir em public.ocs
@@ -267,6 +338,7 @@ BEGIN
     FROM public.staging_resultado r
     LEFT JOIN public.staging_sistec s
       ON TRIM(s.estudante) = TRIM(r.estudante)
+     AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
     WHERE NOT EXISTS (
         SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(r.estudante)
     );
@@ -275,17 +347,27 @@ BEGIN
     RAISE NOTICE '[ETAPA 1] Estudantes: % registro(s) novo(s) inserido(s).', v_estudantes_ins;
 
     -- ==========================================================================
-    -- 1.1 ATUALIZAR ESTUDANTES EXISTENTES (preencher SISTEC ausente)
+    -- 1.1 ATUALIZAR ESTUDANTES EXISTENTES (preencher SISTEC/ciclo/curso ausentes)
+    --     (Preserva cd_sistec, ciclo_sistec e curso_sistec ja preenchidos)
     -- ==========================================================================
     UPDATE public.estudantes e
     SET
-        cd_sistec    = NULLIF(TRIM(s.cd_sistec), ''),
-        ciclo_sistec = COALESCE(NULLIF(TRIM(s.ciclo), ''), e.ciclo_sistec),
-        curso_sistec = COALESCE(NULLIF(TRIM(s.curso), ''), e.curso_sistec)
+        cd_sistec    = COALESCE(NULLIF(TRIM(e.cd_sistec), ''),    NULLIF(TRIM(s.cd_sistec), '')),
+        ciclo_sistec = COALESCE(NULLIF(TRIM(e.ciclo_sistec), ''), NULLIF(TRIM(s.ciclo), '')),
+        curso_sistec = COALESCE(NULLIF(TRIM(e.curso_sistec), ''), NULLIF(TRIM(s.curso), ''))
     FROM public.staging_sistec s
     WHERE e.nome = TRIM(s.estudante)
-      AND NULLIF(TRIM(e.cd_sistec), '') IS NULL
-      AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL;
+      AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
+      AND (
+          NULLIF(TRIM(e.cd_sistec), '') IS NULL
+          OR (
+              NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '')
+              AND (
+                  (NULLIF(TRIM(e.ciclo_sistec), '') IS NULL AND NULLIF(TRIM(s.ciclo), '') IS NOT NULL)
+                  OR (NULLIF(TRIM(e.curso_sistec), '') IS NULL AND NULLIF(TRIM(s.curso), '') IS NOT NULL)
+              )
+          )
+      );
 
     GET DIAGNOSTICS v_estudantes_upd = ROW_COUNT;
     RAISE NOTICE '[ETAPA 1.1] Estudantes: % registro(s) existente(s) atualizado(s) com SISTEC.', v_estudantes_upd;
@@ -421,6 +503,22 @@ BEGIN
         RAISE EXCEPTION '[ABORTADO] Divergencia na reconciliacao de notas (% conferidas vs % na staging).', v_not_conferidas, v_stg_not_total;
     END IF;
 
+    IF v_stg_sistec_validos > 0 THEN
+        SELECT COUNT(*) INTO v_sistec_conferidos
+        FROM public.staging_sistec s
+        JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
+        WHERE NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
+          AND NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '');
+
+        RAISE NOTICE '[ETAPA 5] Conferencia SISTEC:     % de % presentes e confirmados em producao.',
+                     v_sistec_conferidos, v_stg_sistec_validos;
+
+        IF v_sistec_conferidos <> v_stg_sistec_validos THEN
+            RAISE EXCEPTION '[ABORTADO] Divergencia na reconciliacao SISTEC (% conferidos vs % validos na staging).',
+                            v_sistec_conferidos, v_stg_sistec_validos;
+        END IF;
+    END IF;
+
     -- ==========================================================================
     -- 6. CONTROLE DE DRY-RUN
     -- ==========================================================================
@@ -432,3 +530,5 @@ BEGIN
     RAISE NOTICE ' MIGRACAO CONCLUIDA E CONFIRMADA COM SUCESSO!             ';
     RAISE NOTICE '==========================================================';
 END $$;
+
+COMMIT;
