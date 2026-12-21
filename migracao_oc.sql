@@ -12,6 +12,8 @@
     \set dry_run true
 \endif
 
+ANALYZE public.staging_oc;
+
 BEGIN;
 SELECT set_config('migracao.dry_run', :'dry_run', true) AS dry_run_configurado;
 
@@ -176,14 +178,22 @@ BEGIN
     WITH stg_ocs AS (
         SELECT DISTINCT
             TRIM(oc) AS oc_stg,
-            regexp_replace(lower(trim(oc)), '[^a-z0-9]', '', 'g') AS oc_norm
+            regexp_replace(
+                translate(lower(trim(oc)),
+                          'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc'),
+                '[^a-z0-9]', '', 'g'
+            ) AS oc_norm
         FROM public.staging_oc
     ),
     conflitos AS (
         SELECT s.oc_stg || ' vs prod ' || o.codigo AS item
         FROM stg_ocs s
         JOIN public.ocs o
-          ON regexp_replace(lower(trim(o.codigo)), '[^a-z0-9]', '', 'g') = s.oc_norm
+          ON regexp_replace(
+                 translate(lower(trim(o.codigo)),
+                           'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc'),
+                 '[^a-z0-9]', '', 'g'
+             ) = s.oc_norm
          AND o.codigo <> s.oc_stg
         UNION ALL
         SELECT s1.oc_stg || ' vs staging ' || s2.oc_stg AS item
@@ -197,7 +207,7 @@ BEGIN
     FROM conflitos;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_oc possui % OC(s) com pontuacao/espaco diferente de outra OC: %', v_err_count, v_err_detalhe;
+        RAISE EXCEPTION '[ABORTADO] staging_oc possui % OC(s) com pontuacao/espaco/acento diferente de outra OC: %', v_err_count, v_err_detalhe;
     END IF;
 
     RAISE NOTICE '[ETAPA 0] Pre-validacoes aprovadas (% linha(s) na staging_oc).', v_stg_total;
